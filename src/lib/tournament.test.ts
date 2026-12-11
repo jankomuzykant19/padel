@@ -201,6 +201,27 @@ describe("generateAmericanoRounds", () => {
 
     expect(partners.size).toBeGreaterThanOrEqual(4);
   });
+
+  it("repeats the full schedule for rematch cycles", () => {
+    const players = createPlayers(4);
+    const once = generateAmericanoRounds(players, { courts: 1 });
+    const twice = generateAmericanoRounds(players, { courts: 1, cycles: 2 });
+
+    expect(twice).toHaveLength(once.length * 2);
+    expect(twice.map(({ number }) => number)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(twice.slice(0, once.length).map(({ matches }) => matches)).toEqual(
+      once.map(({ matches }) => matches),
+    );
+    expect(
+      twice.slice(once.length).map(({ matches }) =>
+        matches.map(({ team1, team2, court }) => ({ team1, team2, court })),
+      ),
+    ).toEqual(
+      once.map(({ matches }) =>
+        matches.map(({ team1, team2, court }) => ({ team1, team2, court })),
+      ),
+    );
+  });
 });
 
 describe("generateMexicanoRound", () => {

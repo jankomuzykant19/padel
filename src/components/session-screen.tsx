@@ -239,6 +239,9 @@ function SessionHeader({ data, pin }: { data: SessionData; pin: string }) {
       </div>
       <p className="mt-8 font-mono text-[11px] font-bold uppercase tracking-[0.16em] text-accent-strong">
         {data.session.mode} · {data.session.points_per_match} pkt
+        {data.session.mode === "americano" && data.session.cycle_count > 1
+          ? ` · ${data.session.cycle_count} cykle`
+          : ""}
       </p>
       <h1 className="mt-2 text-4xl font-black uppercase leading-none tracking-[-0.055em]">
         {data.session.name}
@@ -372,6 +375,7 @@ function RoundView({
       if (data.session.mode === "americano") {
         rounds = generateAmericanoRounds(players, {
           courts: data.session.court_count,
+          cycles: data.session.cycle_count ?? 1,
         });
       } else {
         const randomized = shuffledPlayers(players);

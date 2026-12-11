@@ -8,6 +8,7 @@ export type Session = {
   mode: GameMode;
   status: "draft" | "active" | "finished";
   court_count: number;
+  cycle_count: number;
   points_per_match: number;
   bye_points: number | null;
 };

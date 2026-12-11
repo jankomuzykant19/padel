@@ -68,6 +68,7 @@ export function HomeScreen() {
           name: String(form.get("name")).trim(),
           mode: String(form.get("mode")) as GameMode,
           court_count: Number(form.get("courts")),
+          cycle_count: Number(form.get("cycles") || 1),
           points_per_match: Number(form.get("points")),
           bye_points: form.get("byeEnabled")
             ? Number(form.get("byePoints"))
@@ -236,6 +237,7 @@ function SessionForm({
 }) {
   const [playerCount, setPlayerCount] = useState(4);
   const [byeEnabled, setByeEnabled] = useState(false);
+  const [mode, setMode] = useState<GameMode>("americano");
 
   return (
     <section className="py-9">
@@ -265,11 +267,23 @@ function SessionForm({
           <legend className="field-label">Format</legend>
           <div className="segmented">
             <label>
-              <input defaultChecked name="mode" type="radio" value="americano" />
+              <input
+                checked={mode === "americano"}
+                name="mode"
+                onChange={() => setMode("americano")}
+                type="radio"
+                value="americano"
+              />
               <span>Americano</span>
             </label>
             <label>
-              <input name="mode" type="radio" value="mexicano" />
+              <input
+                checked={mode === "mexicano"}
+                name="mode"
+                onChange={() => setMode("mexicano")}
+                type="radio"
+                value="mexicano"
+              />
               <span>Mexicano</span>
             </label>
           </div>
@@ -279,6 +293,18 @@ function SessionForm({
           <NumberField label="Korty" max={20} min={1} name="courts" value={1} />
           <NumberField label="Punkty / mecz" max={100} min={1} name="points" value={16} />
         </div>
+
+        {mode === "americano" && (
+          <div>
+            <NumberField
+              label="Cykle (1 = pełna runda, 2 = +rewanż)"
+              max={5}
+              min={1}
+              name="cycles"
+              value={1}
+            />
+          </div>
+        )}
 
         <div>
           <label className="flex min-h-12 cursor-pointer items-center justify-between border-y border-ink/10 py-3 font-semibold">

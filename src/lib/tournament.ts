@@ -39,6 +39,8 @@ export interface StandingOptions {
 
 export interface GeneratorOptions {
   courts: number;
+  /** How many full Americano schedules to generate (1 = once, 2 = +rematch). */
+  cycles?: number;
 }
 
 function assertPlayers(players: Player[]): void {
@@ -183,11 +185,35 @@ export function generateAmericanoRounds(
 ): Round[] {
   assertPlayers(players);
   assertPositiveInteger(options.courts, "courts");
+  const cycles = options.cycles ?? 1;
+  assertPositiveInteger(cycles, "cycles");
 
+  const baseRounds = generateAmericanoCycle(players, options.courts);
+  if (cycles === 1) {
+    return baseRounds;
+  }
+
+  return Array.from({ length: cycles }, (_, cycleIndex) =>
+    baseRounds.map((round) => {
+      const number = cycleIndex * baseRounds.length + round.number;
+      return {
+        number,
+        byePlayerIds: [...round.byePlayerIds],
+        matches: round.matches.map((match) => ({
+          ...match,
+          id: `americano-${number}-${match.court}`,
+          round: number,
+        })),
+      };
+    }),
+  ).flat();
+}
+
+function generateAmericanoCycle(players: Player[], courts: number): Round[] {
   const playerIds = players.map(({ id }) => id);
   const activeCount = Math.min(
     Math.floor(playerIds.length / 4) * 4,
-    options.courts * 4,
+    courts * 4,
   );
 
   if (activeCount === playerIds.length) {
@@ -219,7 +245,7 @@ export function generateAmericanoRounds(
   const divisor = greatestCommonDivisor(playerIds.length, activeCount);
   const roundsPerCycle = playerIds.length / divisor;
   const gamesPerCycle = activeCount / divisor;
-  const cycleCount = Math.ceil((playerIds.length - 1) / gamesPerCycle);
+  const scheduleCycles = Math.ceil((playerIds.length - 1) / gamesPerCycle);
   const patterns = [
     [0, 3, 1, 2],
     [0, 2, 1, 3],
@@ -227,7 +253,7 @@ export function generateAmericanoRounds(
   ];
 
   return Array.from(
-    { length: roundsPerCycle * cycleCount },
+    { length: roundsPerCycle * scheduleCycles },
     (_, roundIndex) => {
       const start =
         (((roundIndex % roundsPerCycle) * activeCount +
