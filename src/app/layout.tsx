@@ -21,13 +21,15 @@ export const metadata: Metadata = {
     title: "Punto",
     statusBarStyle: "default",
   },
+  formatDetection: { telephone: false },
   icons: {
     apple: "/icons/apple-touch-icon.png",
   },
 };
 
 export const viewport: Viewport = {
-  themeColor: "#171a16",
+  // Same as the page, so the phone status bar blends in with the app.
+  themeColor: "#f3f1e8",
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",

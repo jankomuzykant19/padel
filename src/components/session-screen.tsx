@@ -3,22 +3,36 @@
 import {
   ArrowLeft,
   Check,
-  Clipboard,
+  Flag,
   LoaderCircle,
   Medal,
+  Pencil,
   Radio,
+  RotateCcw,
+  Share,
+  Trophy,
   Users,
+  WifiOff,
 } from "lucide-react";
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import type {
-  RoundBye,
-  Session,
-  SessionMatch,
-  SessionPlayer,
-  SessionRound,
-} from "@/lib/database";
-import { createClient } from "@/lib/supabase/client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Finale } from "@/components/finale";
+import { Ranking, RoundSummary, ScoreSheet } from "@/components/sheets";
+import type { SessionMatch, SessionRound } from "@/lib/database";
+import { forgetSession, rememberSession, share } from "@/lib/device";
+import {
+  getCurrentRound,
+  isRoundDone,
+  isSessionOver,
+  plural,
+  rankPlayers,
+  roundByes,
+  roundMatches,
+  type SessionData,
+  toTournamentPlayers,
+  toTournamentRounds,
+} from "@/lib/session";
+import { createClient, ensureUser } from "@/lib/supabase/client";
 import {
   calculateStandings,
   generateAmericanoRounds,
@@ -28,103 +42,81 @@ import {
   type Standing,
 } from "@/lib/tournament";
 
-type SessionData = {
-  session: Session;
-  players: SessionPlayer[];
-  rounds: SessionRound[];
-  matches: SessionMatch[];
-  byes: RoundBye[];
-  isOwner: boolean;
-};
-
 type Tab = "round" | "table" | "players";
+
+const NOT_FOUND = "Nie ma rozgrywki z takim PIN-em.";
+const OFFLINE = "Coś poszło nie tak. Sprawdź połączenie i spróbuj ponownie.";
 
 export function SessionScreen({ pin }: { pin: string }) {
   const [data, setData] = useState<SessionData | null>(null);
   const [tab, setTab] = useState<Tab>("round");
   const [error, setError] = useState("");
+  const [summaryId, setSummaryId] = useState<string | null>(null);
+  const [finaleClosed, setFinaleClosed] = useState(false);
+  const [working, setWorking] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const userId = useRef<string | null>(null);
+  const requests = useRef({ sent: 0, applied: 0 });
+  const doneRounds = useRef<Set<string> | null>(null);
   const sessionId = data?.session.id;
 
   const loadSession = useCallback(async () => {
+    const request = ++requests.current.sent;
+
     try {
       const supabase = createClient();
-      let {
-        data: { user },
-      } = await supabase.auth.getUser();
-
-      if (!user) {
-        const { data: signedIn, error: signInError } =
-          await supabase.auth.signInAnonymously();
-        if (signInError || !signedIn.user) {
-          throw signInError;
+      if (!userId.current) {
+        const id = await ensureUser();
+        const { error: joinError } = await supabase.rpc("join_session", {
+          input_pin: pin,
+        });
+        if (joinError?.message === "Session not found") {
+          forgetSession(pin);
+          setError(NOT_FOUND);
+          return;
         }
-        user = signedIn.user;
+        if (joinError) throw joinError;
+        userId.current = id;
       }
 
-      const { error: joinError } = await supabase.rpc("join_session", {
-        input_pin: pin,
-      });
-      if (joinError) {
-        throw new Error("Nie znaleziono tej sesji.");
-      }
-
-      const { data: session, error: sessionError } = await supabase
+      // One request, so rounds and scores always come from the same moment.
+      const { data: row, error: loadError } = await supabase
         .from("sessions")
-        .select("*")
+        .select("*, players(*), rounds(*), matches(*), round_byes(*)")
         .eq("pin", pin)
+        .order("seed", { referencedTable: "players" })
+        .order("number", { referencedTable: "rounds" })
+        .order("court", { referencedTable: "matches" })
         .single();
-      if (sessionError || !session) {
-        throw sessionError;
-      }
+      if (loadError) throw loadError;
+      if (request < requests.current.applied) return;
+      requests.current.applied = request;
 
-      const [playersResult, roundsResult, matchesResult, byesResult] =
-        await Promise.all([
-        supabase
-          .from("players")
-          .select("*")
-          .eq("session_id", session.id)
-          .order("seed"),
-        supabase
-          .from("rounds")
-          .select("*")
-          .eq("session_id", session.id)
-          .order("number"),
-        supabase
-          .from("matches")
-          .select("*")
-          .eq("session_id", session.id)
-          .order("court"),
-        supabase
-          .from("round_byes")
-          .select("*")
-          .eq("session_id", session.id),
-      ]);
-
-      if (
-        playersResult.error ||
-        roundsResult.error ||
-        matchesResult.error ||
-        byesResult.error
-      ) {
-        throw (
-          playersResult.error ??
-          roundsResult.error ??
-          matchesResult.error ??
-          byesResult.error
-        );
-      }
-
-      setData({
+      const { players, rounds, matches, round_byes: byes, ...session } = row;
+      const next: SessionData = {
         session,
-        players: playersResult.data,
-        rounds: roundsResult.data,
-        matches: matchesResult.data,
-        byes: byesResult.data,
-        isOwner: session.owner_id === user.id,
-      });
+        players,
+        rounds,
+        matches,
+        byes,
+        isOwner: session.owner_id === userId.current,
+      };
+
+      // Announce a round that was completed since the previous load, no matter
+      // whose phone the last score came from.
+      const done = next.rounds.filter((round) => isRoundDone(next, round));
+      const justDone = done.findLast(
+        ({ id }) => doneRounds.current && !doneRounds.current.has(id),
+      );
+      doneRounds.current = new Set(done.map(({ id }) => id));
+      if (isSessionOver(next)) setSummaryId(null);
+      else if (justDone) setSummaryId(justDone.id);
+
+      rememberSession({ pin, name: session.name });
+      setData(next);
       setError("");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Wystąpił błąd.");
+    } catch {
+      setError(OFFLINE);
     }
   }, [pin]);
 
@@ -137,57 +129,214 @@ export function SessionScreen({ pin }: { pin: string }) {
   useEffect(() => {
     if (!sessionId) return;
 
+    // Starting a session fires one event per match: reload once for all.
+    let timer: number | undefined;
+    const refresh = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void loadSession(), 150);
+    };
+    // Phones suspend a hidden web app together with its socket, so events sent
+    // while the screen was off are lost.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+
     const supabase = createClient();
+    const changes = (table: string, filter: string) =>
+      ({ event: "*", schema: "public", table, filter }) as const;
     const channel = supabase
       .channel(`session-${sessionId}`)
       .on(
         "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "matches",
-          filter: `session_id=eq.${sessionId}`,
-        },
-        () => void loadSession(),
+        changes("matches", `session_id=eq.${sessionId}`),
+        refresh,
+      )
+      .on(
+        "postgres_changes",
+        changes("round_byes", `session_id=eq.${sessionId}`),
+        refresh,
+      )
+      .on(
+        "postgres_changes",
+        changes("sessions", `id=eq.${sessionId}`),
+        refresh,
       )
       .subscribe();
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("online", refresh);
 
     return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("online", refresh);
       void supabase.removeChannel(channel);
     };
   }, [sessionId, loadSession]);
 
-  if (error) {
+  if (!data) {
     return (
       <main className="grid min-h-dvh place-items-center px-5 text-center">
-        <div>
-          <p className="font-mono text-sm font-bold uppercase text-red-700">
-            {error}
-          </p>
-          <Link className="mt-6 inline-flex font-bold underline" href="/">
-            Wróć na start
-          </Link>
-        </div>
+        {error ? (
+          <div>
+            <p className="mx-auto max-w-xs text-lg font-bold" role="alert">
+              {error}
+            </p>
+            {error !== NOT_FOUND && (
+              <button
+                className="primary-button mt-6"
+                onClick={() => void loadSession()}
+                type="button"
+              >
+                Spróbuj ponownie
+              </button>
+            )}
+            <Link
+              className="mt-3 inline-flex min-h-11 items-center font-bold underline"
+              href="/"
+            >
+              Wróć na start
+            </Link>
+          </div>
+        ) : (
+          <LoaderCircle className="animate-spin" aria-label="Ładowanie" />
+        )}
       </main>
     );
   }
 
-  if (!data) {
-    return (
-      <main className="grid min-h-dvh place-items-center">
-        <LoaderCircle className="animate-spin" aria-label="Ładowanie" />
-      </main>
-    );
+  const session = data;
+  const over = isSessionOver(session);
+  const summaryRound = session.rounds.find(({ id }) => id === summaryId);
+  const names = new Map(session.players.map(({ id, name }) => [id, name]));
+
+  async function run(action: () => Promise<void>) {
+    setWorking(true);
+    setActionError("");
+    try {
+      await action();
+    } catch {
+      setActionError(OFFLINE);
+    }
+    // Also after a failure: another phone may have been faster.
+    await loadSession();
+    setWorking(false);
+  }
+
+  async function updateStatus(status: "active" | "finished") {
+    const { error: updateError } = await createClient()
+      .from("sessions")
+      .update({ status })
+      .eq("id", session.session.id);
+    if (updateError) throw updateError;
+  }
+
+  const start = () =>
+    run(async () => {
+      await persistRounds(session, createFirstRounds(session));
+      await updateStatus("active");
+    });
+
+  const drawNextRound = () =>
+    run(async () => {
+      const players = toTournamentPlayers(session.players);
+      const standings = calculateStandings(
+        players,
+        toTournamentRounds(session),
+        {
+          pointsPerMatch: session.session.points_per_match,
+          byePoints: session.session.bye_points ?? 0,
+        },
+      );
+      await persistRounds(session, [
+        generateMexicanoRound(players, standings, {
+          courts: session.session.court_count,
+        }),
+      ]);
+      setSummaryId(null);
+    });
+
+  const finish = () => {
+    if (!window.confirm("Zakończyć grę i pokazać podium?")) return;
+    setFinaleClosed(false);
+    void run(() => updateStatus("finished"));
+  };
+
+  const resume = () =>
+    run(async () => {
+      await updateStatus("active");
+      setFinaleClosed(false);
+    });
+
+  async function saveScore(match: SessionMatch, a: number, b: number) {
+    try {
+      const { error: saveError } = await createClient().rpc("set_match_score", {
+        target_match_id: match.id,
+        input_score_a: a,
+        input_score_b: b,
+      });
+      if (saveError) return false;
+    } catch {
+      return false;
+    }
+    await loadSession();
+    return true;
+  }
+
+  function openTab(next: Tab) {
+    setTab(next);
+    window.scrollTo(0, 0);
   }
 
   return (
-    <main className="mx-auto min-h-dvh w-full max-w-2xl px-5 pb-28 pt-5 sm:px-8">
+    <main className="safe-y mx-auto min-h-dvh w-full max-w-2xl px-5 !pb-32 sm:px-8">
       <SessionHeader data={data} pin={pin} />
-
-      {tab === "round" && (
-        <RoundView data={data} onRefresh={loadSession} />
+      {error && (
+        <div
+          className="mt-4 flex items-center gap-3 rounded-2xl bg-ink px-4 py-2 text-sm text-paper"
+          role="status"
+        >
+          <WifiOff className="shrink-0" size={18} />
+          <span className="flex-1">Brak połączenia. Widzisz ostatnie dane.</span>
+          <button
+            className="min-h-11 font-bold text-accent"
+            onClick={() => void loadSession()}
+            type="button"
+          >
+            Odśwież
+          </button>
+        </div>
       )}
-      {tab === "table" && <StandingsView data={data} />}
+
+      {tab === "round" &&
+        (data.rounds.length ? (
+          <RoundView
+            actionError={actionError}
+            data={data}
+            names={names}
+            onDraw={drawNextRound}
+            onFinish={finish}
+            onResume={resume}
+            onSave={saveScore}
+            onShowFinale={() => setFinaleClosed(false)}
+            over={over}
+            working={working}
+          />
+        ) : (
+          <Lobby
+            actionError={actionError}
+            data={data}
+            onStart={start}
+            working={working}
+          />
+        ))}
+      {tab === "table" && (
+        <section className="enter py-6">
+          <h2 className="mb-5 text-3xl font-black uppercase tracking-[-0.05em]">
+            Tabela
+          </h2>
+          <Ranking rows={rankPlayers(data)} />
+        </section>
+      )}
       {tab === "players" && <PlayersView data={data} />}
 
       <nav className="fixed inset-x-0 bottom-0 z-10 mx-auto grid max-w-2xl grid-cols-3 border-t border-ink/10 bg-paper/95 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 backdrop-blur">
@@ -195,21 +344,39 @@ export function SessionScreen({ pin }: { pin: string }) {
           active={tab === "round"}
           icon={<Radio size={19} />}
           label="Runda"
-          onClick={() => setTab("round")}
+          onClick={() => openTab("round")}
         />
         <TabButton
           active={tab === "table"}
           icon={<Medal size={19} />}
           label="Tabela"
-          onClick={() => setTab("table")}
+          onClick={() => openTab("table")}
         />
         <TabButton
           active={tab === "players"}
           icon={<Users size={19} />}
           label="Gracze"
-          onClick={() => setTab("players")}
+          onClick={() => openTab("players")}
         />
       </nav>
+
+      {summaryRound && !over && (
+        <RoundSummary
+          data={data}
+          key={summaryRound.id}
+          names={names}
+          onClose={() => {
+            setSummaryId(null);
+            openTab("round");
+          }}
+          onDraw={drawNextRound}
+          round={summaryRound}
+          working={working}
+        />
+      )}
+      {over && !finaleClosed && (
+        <Finale data={data} onClose={() => setFinaleClosed(true)} />
+      )}
     </main>
   );
 }
@@ -217,63 +384,46 @@ export function SessionScreen({ pin }: { pin: string }) {
 function SessionHeader({ data, pin }: { data: SessionData; pin: string }) {
   const [copied, setCopied] = useState(false);
 
-  async function copyLink() {
-    await navigator.clipboard.writeText(window.location.href);
+  async function invite() {
+    const result = await share({
+      title: data.session.name,
+      text: `${data.session.name}, PIN: ${pin}`,
+      url: window.location.href,
+    });
+    if (result !== "copied") return;
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
   }
 
   return (
-    <header className="border-b border-ink/10 pb-5">
-      <div className="flex items-center justify-between">
-        <Link aria-label="Strona główna" href="/">
-          <ArrowLeft size={21} />
-        </Link>
-        <button
-          className="flex min-h-11 items-center gap-2 rounded-full border border-ink/15 px-4 font-mono text-xs font-bold tracking-wider"
-          onClick={copyLink}
-        >
-          {copied ? <Check size={15} /> : <Clipboard size={15} />}
-          {pin}
-        </button>
+    <header className="flex items-center gap-2 border-b border-ink/10 pb-3">
+      <Link
+        aria-label="Strona główna"
+        className="-ml-3 grid size-11 shrink-0 place-items-center"
+        href="/"
+      >
+        <ArrowLeft size={21} />
+      </Link>
+      <div className="min-w-0 flex-1">
+        <h1 className="truncate text-lg font-black leading-6 tracking-[-0.03em]">
+          {data.session.name}
+        </h1>
+        <p className="text-xs text-ink/60">
+          {data.session.mode === "americano" ? "Americano" : "Mexicano"}, mecz do{" "}
+          {data.session.points_per_match} pkt
+        </p>
       </div>
-      <p className="mt-8 font-mono text-[11px] font-bold uppercase tracking-[0.16em] text-accent-strong">
-        {data.session.mode} · {data.session.points_per_match} pkt
-        {data.session.mode === "americano" && data.session.cycle_count > 1
-          ? ` · ${data.session.cycle_count} cykle`
-          : ""}
-      </p>
-      <h1 className="mt-2 text-4xl font-black uppercase leading-none tracking-[-0.055em]">
-        {data.session.name}
-      </h1>
+      <button
+        aria-label={copied ? "Skopiowano link" : `Udostępnij sesję, PIN ${pin}`}
+        className="flex min-h-11 shrink-0 items-center gap-2 rounded-full border border-ink/15 px-4 font-mono text-xs font-bold tracking-wider active:bg-white"
+        onClick={invite}
+        type="button"
+      >
+        {copied ? <Check size={15} /> : <Share size={15} />}
+        {pin}
+      </button>
     </header>
   );
-}
-
-function toTournamentPlayers(players: SessionPlayer[]): Player[] {
-  return players.map(({ id, name }) => ({ id, name }));
-}
-
-function toTournamentRounds(data: SessionData): Round[] {
-  return data.rounds.map((round) => ({
-    number: round.number,
-    byePlayerIds: data.byes
-      .filter((bye) => bye.round_id === round.id)
-      .map((bye) => bye.player_id),
-    matches: data.matches
-      .filter((match) => match.round_id === round.id)
-      .map((match) => ({
-        id: match.id,
-        round: round.number,
-        court: match.court,
-        team1: [match.team_a_player_1, match.team_a_player_2],
-        team2: [match.team_b_player_1, match.team_b_player_2],
-        score:
-          match.score_a === null || match.score_b === null
-            ? undefined
-            : [match.score_a, match.score_b],
-      })),
-  }));
 }
 
 async function persistRounds(data: SessionData, rounds: Round[]) {
@@ -344,345 +494,411 @@ function shuffledPlayers(players: Player[]): Player[] {
   return result;
 }
 
-function RoundView({
+function createFirstRounds(data: SessionData): Round[] {
+  const players = toTournamentPlayers(data.players);
+  const courts = data.session.court_count;
+
+  if (data.session.mode === "americano") {
+    return generateAmericanoRounds(players, {
+      courts,
+      cycles: data.session.cycle_count ?? 1,
+    });
+  }
+
+  const randomized = shuffledPlayers(players);
+  const standings: Standing[] = randomized.map((player, index) => ({
+    playerId: player.id,
+    position: index + 1,
+    played: 0,
+    wins: 0,
+    points: 0,
+    pointsFor: 0,
+    pointsAgainst: 0,
+    pointDifference: 0,
+    byes: 0,
+  }));
+  return [generateMexicanoRound(randomized, standings, { courts })];
+}
+
+function Lobby({
+  actionError,
   data,
-  onRefresh,
+  onStart,
+  working,
 }: {
+  actionError: string;
   data: SessionData;
-  onRefresh: () => Promise<void>;
+  onStart: () => void;
+  working: boolean;
 }) {
-  const [working, setWorking] = useState(false);
-  const [actionError, setActionError] = useState("");
-  const currentRound =
-    data.rounds.find((round) => round.status === "active") ??
-    data.rounds.find((round) => round.status === "pending") ??
-    data.rounds.at(-1);
-  const matches = currentRound
-    ? data.matches.filter((match) => match.round_id === currentRound.id)
-    : [];
-  const playerNames = new Map(
-    data.players.map((player) => [player.id, player.name]),
-  );
-
-  async function startSession() {
-    setWorking(true);
-    setActionError("");
-
-    try {
-      const players = toTournamentPlayers(data.players);
-      let rounds: Round[];
-
-      if (data.session.mode === "americano") {
-        rounds = generateAmericanoRounds(players, {
-          courts: data.session.court_count,
-          cycles: data.session.cycle_count ?? 1,
-        });
-      } else {
-        const randomized = shuffledPlayers(players);
-        const standings: Standing[] = randomized.map((player, index) => ({
-          playerId: player.id,
-          position: index + 1,
-          played: 0,
-          wins: 0,
-          points: 0,
-          pointsFor: 0,
-          pointsAgainst: 0,
-          pointDifference: 0,
-          byes: 0,
-        }));
-        rounds = [
-          generateMexicanoRound(randomized, standings, {
-            courts: data.session.court_count,
-          }),
-        ];
-      }
-
-      await persistRounds(data, rounds);
-      const supabase = createClient();
-      const { error } = await supabase
-        .from("sessions")
-        .update({ status: "active" })
-        .eq("id", data.session.id);
-      if (error) throw error;
-      await onRefresh();
-    } catch (reason) {
-      setActionError(
-        reason instanceof Error ? reason.message : "Nie udało się rozpocząć.",
-      );
-    } finally {
-      setWorking(false);
-    }
-  }
-
-  async function createNextMexicanoRound() {
-    setWorking(true);
-    setActionError("");
-
-    try {
-      const players = toTournamentPlayers(data.players);
-      const standings = calculateStandings(
-        players,
-        toTournamentRounds(data),
-        {
-          pointsPerMatch: data.session.points_per_match,
-          byePoints: data.session.bye_points ?? 0,
-        },
-      );
-      const round = generateMexicanoRound(players, standings, {
-        courts: data.session.court_count,
-      });
-      await persistRounds(data, [round]);
-      await onRefresh();
-    } catch (reason) {
-      setActionError(
-        reason instanceof Error
-          ? reason.message
-          : "Nie udało się utworzyć rundy.",
-      );
-    } finally {
-      setWorking(false);
-    }
-  }
-
-  if (!currentRound) {
-    return (
-      <section className="py-16 text-center">
-        <p className="font-mono text-xs font-bold uppercase tracking-widest text-ink/45">
-          Lobby
-        </p>
-        <h2 className="mt-3 text-3xl font-black uppercase tracking-[-0.04em]">
-          {data.players.length} graczy gotowych
-        </h2>
-        <p className="mx-auto mt-4 max-w-sm leading-6 text-ink/55">
-          Harmonogram pojawi się tutaj po rozpoczęciu rozgrywki.
-        </p>
-        {data.isOwner && (
-          <button
-            className="mt-8 min-h-14 rounded-2xl bg-ink px-7 font-bold text-paper"
-            disabled={working}
-            onClick={startSession}
+  return (
+    <section className="enter py-10">
+      <h2 className="text-4xl font-black uppercase leading-none tracking-[-0.05em]">
+        {plural(data.players.length, "gracz", "gracze", "graczy")} na start
+      </h2>
+      <p className="mt-4 max-w-sm leading-6 text-ink/60">
+        {data.isOwner
+          ? "Wyślij PIN pozostałym, żeby mogli śledzić grę i wpisywać wyniki na swoich telefonach."
+          : "Plan gry pojawi się tutaj, gdy organizator rozpocznie."}
+      </p>
+      <ul className="mt-7 flex flex-wrap gap-2">
+        {data.players.map(({ id, name }) => (
+          <li
+            className="max-w-full truncate rounded-full border border-ink/12 bg-white/60 px-4 py-2 font-bold"
+            key={id}
           >
-            {working ? "Losowanie…" : "Rozpocznij sesję"}
-          </button>
-        )}
-        {actionError && <p className="form-error mt-5">{actionError}</p>}
-      </section>
-    );
-  }
+            {name}
+          </li>
+        ))}
+      </ul>
+      {data.isOwner && (
+        <button
+          className="primary-button mt-9"
+          disabled={working}
+          onClick={onStart}
+          type="button"
+        >
+          {working ? "Układam plan…" : "Rozpocznij grę"}
+        </button>
+      )}
+      {actionError && (
+        <p className="form-error mt-5" role="alert">
+          {actionError}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function RoundView({
+  actionError,
+  data,
+  names,
+  onDraw,
+  onFinish,
+  onResume,
+  onSave,
+  onShowFinale,
+  over,
+  working,
+}: {
+  actionError: string;
+  data: SessionData;
+  names: Map<string, string>;
+  onDraw: () => void;
+  onFinish: () => void;
+  onResume: () => void;
+  onSave: (match: SessionMatch, a: number, b: number) => Promise<boolean>;
+  onShowFinale: () => void;
+  over: boolean;
+  working: boolean;
+}) {
+  // null follows the game: whichever round is being played right now.
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  const [editedId, setEditedId] = useState<string | null>(null);
+  const current = getCurrentRound(data)!;
+  const round = data.rounds.find(({ id }) => id === pickedId) ?? current;
+  const matches = roundMatches(data, round);
+  const byes = roundByes(data, round);
+  const edited = data.matches.find(({ id }) => id === editedId);
+  const isMexicano = data.session.mode === "mexicano";
+  const isPast = round.number < current.number;
+  const isFuture = round.number > current.number;
+  const scored = matches.filter(({ status }) => status === "finished").length;
+
+  // A new round starts at the top, wherever the previous one was scrolled to.
+  // Braces matter: newer browsers return a promise here, React wants a cleanup.
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [round.id]);
 
   return (
-    <section className="py-7">
-      <div className="mb-5 flex items-baseline justify-between">
-        <h2 className="text-3xl font-black uppercase tracking-[-0.05em]">
-          Runda {currentRound.number}
-        </h2>
-        <span className="font-mono text-xs font-bold uppercase text-ink/45">
-          {matches.filter((match) => match.status === "finished").length}/
-          {matches.length}
-        </span>
+    <section className="enter py-5">
+      <RoundStrip
+        current={current}
+        data={data}
+        onPick={(id) => setPickedId(id === current.id ? null : id)}
+        selected={round}
+      />
+
+      <div className="enter" key={round.id}>
+        <div className="mb-4 mt-5 flex items-baseline justify-between">
+          <h2 className="text-4xl font-black uppercase tracking-[-0.055em]">
+            Runda {round.number}
+            {!isMexicano && (
+              <span className="text-ink/35">/{data.rounds.length}</span>
+            )}
+          </h2>
+          <span className="text-sm font-bold text-ink/60">
+            {isFuture
+              ? "Jeszcze przed wami"
+              : `Wyniki ${scored} z ${matches.length}`}
+          </span>
+        </div>
+
+        {isPast && (
+          <div className="mb-4 flex items-center gap-3 rounded-2xl border border-ink/12 px-4 py-2 text-sm leading-5 text-ink/70">
+            <p className="flex-1 py-1">
+              Dotknij meczu, żeby poprawić wynik. Tabela przeliczy się sama
+              {isMexicano ? ", ale ułożone już pary zostaną." : "."}
+            </p>
+            <button
+              className="min-h-11 shrink-0 font-bold text-accent-strong"
+              onClick={() => setPickedId(null)}
+              type="button"
+            >
+              Runda {current.number}
+            </button>
+          </div>
+        )}
+
+        <div className="space-y-3">
+          {matches.map((match) => (
+            <MatchCard
+              disabled={isFuture}
+              key={match.id}
+              match={match}
+              names={names}
+              onEdit={() => setEditedId(match.id)}
+            />
+          ))}
+        </div>
+        {byes.length > 0 && (
+          <p className="mt-4 text-sm text-ink/60">
+            Pauza:{" "}
+            <b className="text-ink">
+              {byes.map((id) => names.get(id)).join(", ")}
+            </b>
+          </p>
+        )}
       </div>
 
-      <div className="space-y-3">
-        {matches.map((match) => (
-          <MatchCard
-            key={match.id}
-            match={match}
-            names={playerNames}
-            points={data.session.points_per_match}
-            onSaved={onRefresh}
-          />
-        ))}
-      </div>
-      {data.isOwner &&
-        data.session.mode === "mexicano" &&
-        currentRound.status === "finished" && (
-          <button
-            className="mt-5 min-h-14 w-full rounded-2xl bg-ink px-5 font-bold text-paper"
-            disabled={working}
-            onClick={createNextMexicanoRound}
-          >
-            {working ? "Układam rundę…" : "Następna runda"}
-          </button>
+      <div className="mt-7 space-y-2">
+        {over ? (
+          <>
+            <button
+              className="primary-button"
+              onClick={onShowFinale}
+              type="button"
+            >
+              <Trophy size={19} /> Pokaż podium
+            </button>
+            {data.isOwner && data.session.status === "finished" && (
+              <SecondaryButton disabled={working} onClick={onResume}>
+                <RotateCcw size={17} /> Wznów grę
+              </SecondaryButton>
+            )}
+          </>
+        ) : (
+          data.isOwner && (
+            <>
+              {isMexicano && isRoundDone(data, current) && (
+                <button
+                  className="primary-button"
+                  disabled={working}
+                  onClick={onDraw}
+                  type="button"
+                >
+                  {working
+                    ? "Układam rundę…"
+                    : `Ułóż rundę ${current.number + 1}`}
+                </button>
+              )}
+              {data.matches.some(({ status }) => status === "finished") && (
+                <SecondaryButton disabled={working} onClick={onFinish}>
+                  <Flag size={17} />
+                  {isMexicano ? "Zakończ grę" : "Zakończ wcześniej"}
+                </SecondaryButton>
+              )}
+            </>
+          )
         )}
-      {actionError && <p className="form-error mt-5">{actionError}</p>}
+        {actionError && (
+          <p className="form-error" role="alert">
+            {actionError}
+          </p>
+        )}
+      </div>
+
+      {edited && (
+        <ScoreSheet
+          key={edited.id}
+          match={edited}
+          names={names}
+          onClose={() => setEditedId(null)}
+          onSave={onSave}
+          points={data.session.points_per_match}
+        />
+      )}
     </section>
+  );
+}
+
+function SecondaryButton({
+  children,
+  disabled,
+  onClick,
+}: {
+  children: React.ReactNode;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      className="flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl font-bold text-ink/70 disabled:opacity-50"
+      disabled={disabled}
+      onClick={onClick}
+      type="button"
+    >
+      {children}
+    </button>
+  );
+}
+
+function RoundStrip({
+  current,
+  data,
+  onPick,
+  selected,
+}: {
+  current: SessionRound;
+  data: SessionData;
+  onPick: (id: string) => void;
+  selected: SessionRound;
+}) {
+  const strip = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const active = strip.current?.querySelector<HTMLElement>("[aria-current]");
+    if (!strip.current || !active) return;
+    strip.current.scrollTo({
+      left:
+        active.offsetLeft -
+        (strip.current.clientWidth - active.clientWidth) / 2,
+      behavior: "smooth",
+    });
+  }, [selected.id]);
+
+  if (data.rounds.length < 2) return null;
+
+  return (
+    <nav
+      aria-label="Rundy"
+      className="relative -mx-5 flex gap-1.5 overflow-x-auto px-5 py-1 [scrollbar-width:none] sm:-mx-8 sm:px-8"
+      ref={strip}
+    >
+      {data.rounds.map((round) => {
+        const done = isRoundDone(data, round);
+        const playing = round.id === current.id && !done;
+        return (
+          <button
+            aria-current={round.id === selected.id ? "true" : undefined}
+            aria-label={`Runda ${round.number}${done ? ", zakończona" : playing ? ", trwa" : ""}`}
+            className={`flex h-11 min-w-11 shrink-0 items-center justify-center gap-1 rounded-xl px-3 font-mono text-sm font-bold aria-[current]:bg-ink aria-[current]:text-paper ${
+              playing
+                ? "bg-accent"
+                : done
+                  ? "bg-white/70"
+                  : "border border-ink/15 text-ink/60"
+            }`}
+            key={round.id}
+            onClick={() => onPick(round.id)}
+            type="button"
+          >
+            {round.number}
+            {done && <Check aria-hidden size={13} strokeWidth={3} />}
+          </button>
+        );
+      })}
+    </nav>
   );
 }
 
 function MatchCard({
+  disabled,
   match,
   names,
-  onSaved,
-  points,
+  onEdit,
 }: {
+  disabled: boolean;
   match: SessionMatch;
   names: Map<string, string>;
-  onSaved: () => Promise<void>;
-  points: number;
+  onEdit: () => void;
 }) {
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-
-  async function saveScore(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setSaving(true);
-    setError("");
-    const form = new FormData(event.currentTarget);
-    const scoreA = Number(form.get("scoreA"));
-    const scoreB = Number(form.get("scoreB"));
-
-    const supabase = createClient();
-    const { error: saveError } = await supabase.rpc("set_match_score", {
-      target_match_id: match.id,
-      input_score_a: scoreA,
-      input_score_b: scoreB,
-    });
-
-    if (saveError) {
-      setError(`Wynik musi sumować się do ${points}.`);
-    } else {
-      await onSaved();
-    }
-    setSaving(false);
-  }
+  const finished = match.status === "finished";
+  const teams = [
+    {
+      players: [match.team_a_player_1, match.team_a_player_2],
+      score: match.score_a,
+      won: finished && match.score_a! > match.score_b!,
+    },
+    {
+      players: [match.team_b_player_1, match.team_b_player_2],
+      score: match.score_b,
+      won: finished && match.score_b! > match.score_a!,
+    },
+  ];
 
   return (
-    <article className="rounded-2xl border border-ink/12 bg-white/55 p-4">
-      <p className="mb-4 font-mono text-[10px] font-bold uppercase tracking-[0.16em] text-ink/45">
-        Kort {match.court}
-      </p>
-      <form className="grid grid-cols-[1fr_auto_1fr] items-center gap-3" onSubmit={saveScore}>
-        <Team
-          names={[
-            names.get(match.team_a_player_1) ?? "—",
-            names.get(match.team_a_player_2) ?? "—",
-          ]}
-        />
-        <div className="flex items-center gap-1">
-          <input
-            aria-label="Wynik pierwszej pary"
-            className="score-input"
-            defaultValue={match.score_a ?? ""}
-            max={points}
-            min={0}
-            name="scoreA"
-            required
-            type="number"
-          />
-          <span className="font-mono font-bold text-ink/30">:</span>
-          <input
-            aria-label="Wynik drugiej pary"
-            className="score-input"
-            defaultValue={match.score_b ?? ""}
-            max={points}
-            min={0}
-            name="scoreB"
-            required
-            type="number"
-          />
-        </div>
-        <Team
-          align="right"
-          names={[
-            names.get(match.team_b_player_1) ?? "—",
-            names.get(match.team_b_player_2) ?? "—",
-          ]}
-        />
-        <div className="col-span-3 mt-2">
-          {error && <p className="mb-2 text-center text-xs font-bold text-red-700">{error}</p>}
-          <button
-            className="min-h-11 w-full rounded-xl bg-ink font-bold text-paper disabled:opacity-50"
-            disabled={saving}
+    <button
+      className="block w-full rounded-2xl border border-ink/12 bg-white/60 p-4 text-left transition-transform enabled:active:scale-[0.985]"
+      disabled={disabled}
+      onClick={onEdit}
+      type="button"
+    >
+      <span className="flex items-center justify-between text-sm font-bold">
+        <span className="text-ink/60">Kort {match.court}</span>
+        {!disabled && (
+          <span
+            className={`flex items-center gap-1.5 ${finished ? "text-ink/60" : "text-accent-strong"}`}
           >
-            {match.status === "finished" ? "Popraw wynik" : "Zapisz wynik"}
-          </button>
-        </div>
-      </form>
-    </article>
-  );
-}
-
-function Team({
-  align = "left",
-  names,
-}: {
-  align?: "left" | "right";
-  names: string[];
-}) {
-  return (
-    <div className={align === "right" ? "text-right" : ""}>
-      {names.map((name) => (
-        <p className="truncate text-sm font-bold leading-6" key={name}>
-          {name}
-        </p>
+            <Pencil aria-hidden size={14} />
+            {finished ? "Popraw" : "Wpisz wynik"}
+          </span>
+        )}
+      </span>
+      {teams.map(({ players, score, won }, index) => (
+        <span
+          className={`flex items-center justify-between gap-3 ${index ? "mt-3 border-t border-dashed border-ink/20 pt-3" : "mt-3"}`}
+          key={index}
+        >
+          <span className="min-w-0">
+            {players.map((id) => (
+              <span className="block truncate font-bold leading-6" key={id}>
+                {names.get(id) ?? "—"}
+              </span>
+            ))}
+          </span>
+          <span
+            className={`score-pop grid h-13 w-15 shrink-0 place-items-center rounded-xl font-mono text-2xl font-black tabular-nums ${
+              won ? "bg-accent" : finished ? "bg-ink/6" : "border border-dashed border-ink/25 text-ink/35"
+            }`}
+            key={score}
+          >
+            {score ?? "–"}
+          </span>
+        </span>
       ))}
-    </div>
-  );
-}
-
-function StandingsView({ data }: { data: SessionData }) {
-  const standings = useMemo(() => {
-    const names = new Map(
-      data.players.map((player) => [player.id, player.name]),
-    );
-    return calculateStandings(
-      toTournamentPlayers(data.players),
-      toTournamentRounds(data),
-      {
-        pointsPerMatch: data.session.points_per_match,
-        byePoints: data.session.bye_points ?? 0,
-      },
-    ).map((standing) => ({
-      ...standing,
-      name: names.get(standing.playerId)!,
-    }));
-  }, [data]);
-
-  return (
-    <section className="py-7">
-      <h2 className="text-3xl font-black uppercase tracking-[-0.05em]">
-        Tabela
-      </h2>
-      <div className="mt-6 overflow-hidden rounded-2xl border border-ink/12 bg-white/50">
-        {standings.map((row) => (
-          <div
-            className="grid grid-cols-[2rem_1fr_3rem_3rem] items-center gap-2 border-b border-ink/8 px-4 py-4 last:border-0"
-            key={row.playerId}
-          >
-            <span className="font-mono text-xs font-bold text-ink/40">
-              {String(row.position).padStart(2, "0")}
-            </span>
-            <span className="truncate font-bold">{row.name}</span>
-            <span className="text-right font-mono text-xs text-ink/50">
-              {row.pointDifference > 0 ? "+" : ""}
-              {row.pointDifference}
-            </span>
-            <span className="text-right font-mono text-lg font-black">
-              {row.points}
-            </span>
-          </div>
-        ))}
-      </div>
-    </section>
+    </button>
   );
 }
 
 function PlayersView({ data }: { data: SessionData }) {
   return (
-    <section className="py-7">
+    <section className="enter py-6">
       <h2 className="text-3xl font-black uppercase tracking-[-0.05em]">
         Gracze
       </h2>
-      <div className="mt-6 grid gap-2 sm:grid-cols-2">
+      <div className="mt-5 grid gap-2 sm:grid-cols-2">
         {data.players.map((player, index) => (
           <div
             className="flex min-h-14 items-center gap-4 rounded-xl border border-ink/10 bg-white/45 px-4"
             key={player.id}
           >
-            <span className="font-mono text-xs font-bold text-ink/35">
-              {String(index + 1).padStart(2, "0")}
+            <span className="font-mono text-sm font-bold text-ink/60">
+              {index + 1}
             </span>
-            <span className="font-bold">{player.name}</span>
+            <span className="min-w-0 truncate font-bold">{player.name}</span>
           </div>
         ))}
       </div>
@@ -703,10 +919,12 @@ function TabButton({
 }) {
   return (
     <button
-      className={`flex min-h-14 flex-col items-center justify-center gap-1 rounded-xl text-[11px] font-bold ${
-        active ? "bg-ink text-paper" : "text-ink/50"
+      className={`flex min-h-14 flex-col items-center justify-center gap-1 rounded-xl text-xs font-bold ${
+        active ? "bg-ink text-paper" : "text-ink/60"
       }`}
+      aria-current={active ? "page" : undefined}
       onClick={onClick}
+      type="button"
     >
       {icon}
       {label}
