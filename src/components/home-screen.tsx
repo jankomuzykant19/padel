@@ -1,6 +1,14 @@
 "use client";
 
-import { ArrowRight, History, Plus, Trophy, Users, X } from "lucide-react";
+import {
+  ArrowRight,
+  History,
+  Minus,
+  Plus,
+  Trophy,
+  Users,
+  X,
+} from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, KeyboardEvent, useState } from "react";
@@ -258,6 +266,7 @@ function SessionForm({
   const [wantedCourts, setCourts] = useState(1);
   const [cycles, setCycles] = useState(1);
   const [points, setPoints] = useState(16);
+  const [customPoints, setCustomPoints] = useState(false);
   const [byeEnabled, setByeEnabled] = useState(false);
   const [wantedByePoints, setByePoints] = useState<number | null>(null);
   const [invalid, setInvalid] = useState("");
@@ -433,22 +442,28 @@ function SessionForm({
             `W każdej rundzie pauzuje ${plural(byes, "osoba", "osoby", "osób")}.`}
         </Choice>
 
-        <Choice
+        <Choice<number | "custom">
           label="Punkty w meczu"
           name="points"
-          onChange={setPoints}
-          options={POINTS.map((value) => ({ value, label: String(value) }))}
-          value={points}
+          onChange={(value) => {
+            setCustomPoints(value === "custom");
+            if (value !== "custom") setPoints(value);
+          }}
+          options={[
+            ...POINTS.map((value) => ({ value, label: String(value) })),
+            { value: "custom", label: "Inna" },
+          ]}
+          value={customPoints ? "custom" : points}
         >
-          <label className="mt-1 flex min-h-11 items-center justify-between">
-            Inna liczba punktów
-            <NumberSelect
+          {customPoints && (
+            <Stepper
+              label="Punkty w meczu"
               max={100}
               min={1}
               onChange={setPoints}
               value={points}
             />
-          </label>
+          )}
         </Choice>
 
         {mode === "americano" && (
@@ -478,15 +493,15 @@ function SessionForm({
               />
             </label>
             {byeEnabled && (
-              <label className="flex min-h-12 items-center justify-between text-sm text-ink/60">
-                Ile punktów dostaje pauzujący
-                <NumberSelect
+              <div className="pb-3">
+                <Stepper
+                  label="Punkty za pauzę"
                   max={points}
                   min={0}
                   onChange={setByePoints}
                   value={byePoints}
                 />
-              </label>
+              </div>
             )}
           </div>
         )}
@@ -556,30 +571,53 @@ function Choice<T extends string | number>({
   );
 }
 
-/** A native select: on phones it opens the system wheel, not the keyboard. */
-function NumberSelect({
+function Stepper({
+  label,
   max,
   min,
   onChange,
   value,
 }: {
+  label: string;
   max: number;
   min: number;
   onChange: (value: number) => void;
   value: number;
 }) {
+  const button =
+    "grid h-12 w-16 place-items-center rounded-xl bg-white text-ink transition-transform active:scale-90 disabled:opacity-35";
+
   return (
-    <select
-      className="number-select"
-      onChange={(event) => onChange(Number(event.target.value))}
-      value={value}
+    <div
+      aria-label={label}
+      className="enter flex items-center justify-between rounded-2xl border border-ink/15 p-1"
+      role="group"
     >
-      {Array.from({ length: max - min + 1 }, (_, index) => (
-        <option key={index} value={min + index}>
-          {min + index}
-        </option>
-      ))}
-    </select>
+      <button
+        aria-label="Mniej"
+        className={button}
+        disabled={value <= min}
+        onClick={() => onChange(value - 1)}
+        type="button"
+      >
+        <Minus size={20} strokeWidth={2.5} />
+      </button>
+      <output className="text-sm text-ink/60">
+        <b className="mr-1.5 font-mono text-2xl font-black tabular-nums text-ink">
+          {value}
+        </b>
+        pkt
+      </output>
+      <button
+        aria-label="Więcej"
+        className={button}
+        disabled={value >= max}
+        onClick={() => onChange(value + 1)}
+        type="button"
+      >
+        <Plus size={20} strokeWidth={2.5} />
+      </button>
+    </div>
   );
 }
 

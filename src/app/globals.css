@@ -164,18 +164,6 @@ dialog:focus-visible {
   outline-offset: 2px;
 }
 
-.number-select {
-  min-height: 2.75rem;
-  border: 1px solid rgb(23 26 22 / 15%);
-  border-radius: 0.75rem;
-  background: white;
-  padding: 0 0.75rem;
-  color: var(--ink);
-  font-family: var(--font-geist-mono), monospace;
-  font-size: 1rem;
-  font-weight: 700;
-}
-
 .segmented input:checked + span {
   background: var(--ink);
   color: var(--paper);
